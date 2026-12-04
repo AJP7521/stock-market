@@ -1348,3 +1348,96 @@ dependency change. **No live Claude call was made**: all checks below use the te
 
 Not checked: a live Claude answer to "What does Wait mean?" (needs the student's go-ahead to use the `.env` key).
 
+
+## Prompt 19 · Two-way real-time speech through a live API (2026-12-03)
+
+New: `backend/live_voice.py` (OpenAI GPT-Live session exchange, labelled test double, `config()`), live sessions in
+`backend/voice.py` (`start_live_session`, `add_transcript`, `live_instructions`, columns `transport`,
+`provider_session_id`, `usage_seconds` added to `voice_sessions` with an in-place migration), routes
+`GET /api/voice/config`, `POST /api/voice/live-sessions`, `POST /api/voice/sessions/{id}/transcript`, `usage_seconds`
+on `/end`, and a Live / Browser mode in `frontend/src/VoicePanel.vue` (WebRTC). **No dependency change** (CHECK:
+`openai`, `httpx` and `google-genai` are not installed; the backend uses `urllib`, the browser its own WebRTC; no
+manifest or lockfile changed). **No live OpenAI call was made**: `OPENAI_API_KEY` is not in `.env`.
+
+Provider facts were read from the OpenAI guides (`voice-webrtc?voice-api=live`, `live-conversations`), not observed
+live: endpoint `POST /v1/live/sessions`, JSON `{session, transport: {type: webrtc, sdp}}` → 201
+`{session.id, transport.sdp}`; data channel `oai-events`; transcript deltas without a turn ID; `session.close` /
+`session.closed` (usage, reason). Not stated in the guides: maximum session length and per-minute price.
+
+### Mocked checks (OpenAI mocked or test double, **test data**, **stand-in WebRTC**)
+| Check | Command | Expected | Observed |
+|---|---|---|---|
+| Live voice tests, 9 new: request URL, method, Bearer header, body (model, instructions, offer SDP, no delegation); optional voice; HTTP 401, timeout and a reply without an answer raise errors that do not contain the key; missing key; provider choice and `config()` never show the key; a live session stores `webrtc_live`, the provider ID and the unchanged record in the instructions, takes transcripts, refuses Claude turns, ends with usage 42.5 s and adds no order, fill or decision; a failed connection ends the session with the reason; transcript rules; migration of an old `voice_sessions` table | `python3 -m unittest backend.tests.test_live_voice -v` | OK | **OK** on the first run (21 tests including the inherited automation fixture tests) |
+| Full unit suite | `python3 -m unittest discover -s backend/tests -t .` | OK | **185 tests, OK** |
+| Frontend build | `npm --prefix frontend run build` | builds | **built** |
+| SmokeTest check 6 (stand-in WebRTC in the test browser, live test double in the backend) | `python3 -m backend.smoke` | PASS | run 1 **ERROR** (`smoke-20261203-182610`): the decision list had not loaded when the check read it (`int('')`). AutoLoop cycle 1: wait for a selected decision. Run 2 **ERROR** (`smoke-20261203-182654`): the stand-in script had a syntax error (a line break inside a JS string), so the real browser APIs ran, no request reached FastAPI and the page closed. AutoLoop cycle 2: the stand-in's offer is one line; `node --check` passes. Run 3 **FAIL 120/121** (`smoke-20261203-182826`): "record on screen = stored summary" read a collapsed `<details>` with `inner_text` (empty). AutoLoop cycle 3: compare `text_content`. Run 4 **PASS 121/121** (`smoke-20261203-182907`) |
+
+Check 6 observed in run 4: Live is the default mode; "MOCK test double" on screen; `session.started` → phase `live`;
+microphone active; the test-double answer applied and the data channel named `oai-events`; session row
+`webrtc_live`, `mock`, `test-live-1`; the record on screen equals `summary_text`; three transcript segments on screen
+and in `voice_turns` (user, assistant, user; status `transcript`); End voice → `{"type":"session.close"}` sent,
+connection closed, the track `ended`, "released" on screen; usage 17 s and reason "ended by the student (provider:
+close_requested)" stored; a denied microphone shows "Microphone access was denied" and adds no session; orders and
+fills unchanged (6, 5).
+
+### Still to run (needs the student)
+- **Live GPT-Live session** in Google Chrome on localhost with a real microphone and speakers, after the student adds
+  `OPENAI_API_KEY` to `.env`: ask "What did the agents decide for this symbol?" and "What happened to the paper
+  account?", compare the spoken answers and stored transcripts with the selected SQLite record, End voice and confirm
+  the microphone is released; record the voice seconds billed.
+- A failed live connection with the real endpoint (for example a wrong key): message on screen, microphone released,
+  session ended with the reason.
+- Whether input transcripts arrive without extra configuration (the guides do not say).
+
+### Live check (OpenAI GPT-Live, **live provider**, real database, 2026-12-03 23:52–23:53 UTC, the student's session)
+Backend `backend` (real `market.sqlite`, live feed on, `OPENAI_API_KEY` added by the student to `.env`), frontend
+`frontend`, Live mode, decision **#1**: AAPL 1m, candle 2026-11-17 22:03 UTC, market data "Yahoo Finance (recorded in
+SQLite)", SMA5 350.4688 < SMA20 350.4958 (crossover down), analyst **wait**, reviewer **accept**, a manual question,
+so **no simulated trade**; account $1,000.00 cash, 0 shares. Evidence: `voice_sessions`, `voice_turns` and the
+backend log (the browser pane had closed before the screen could be read).
+
+| Session | Asked (transcript) | Answer (transcript) | Compared with the record | Stored |
+|---|---|---|---|---|
+| 1 (23:52:14) | — | — | — | session created (201, provider ID stored), **no transcript, never ended, no usage** |
+| 2 (23:52:34) | "What happened to the paper account?" | "Nothing changed. It stayed at one thousand dollars cash and zero shares because this was a manual question and manual questions never place orders." | **correct** ($1,000, 0 shares, manual question, no trade) | 15 s; "ended by the student (provider: close_requested)" |
+| 3 (23:52:54) | "Explain what the chart means" | "It's a one-minute test-price snapshot for Apple. At that candle, the short SMA 5 was slightly below the SMA 20, which is a down crossover. The analyst suggested to wait. The reviewer…" (cut off by End voice) | SMA5 below SMA20, down crossover and wait are **correct**; "test-price" is **wrong**: the record says Yahoo Finance data recorded in SQLite | 16 s; "ended by the student (provider: close_requested)" |
+
+All three used `gpt-live-1.1`, `call_kind live`, transport `webrtc_live`, and the same read-only record. The key did
+not appear in the log or the database. The planned question "What did the agents decide for this symbol?" was not
+asked; session 3's answer covers the analyst's choice only up to the cut-off.
+
+Problems found and fixed (AutoLoop):
+1. **Transcript split into pieces.** Session 2 stored four rows ("What happened to the paper account" / "?" /
+   "Nothing" / "changed. …"): the student's final "?" arrived after the reply had started, and the panel finished a
+   segment on every change of speaker. Fix: each speaker keeps an open segment that is finished 1 s after the other
+   speaker starts (late pieces still join it) or on End voice.
+2. **Session 1 left open.** It was created but never ended; the likely cause is End voice pressed while FastAPI and
+   OpenAI were still answering the offer: the panel stopped before it knew the session ID, then ignored the late
+   reply. Fix: a reply that arrives after End voice ends that session ("ended before the connection opened"). Session
+   1 in the real database is left as it was.
+3. **Open (not fixed):** the model called recorded Yahoo data "test-price". The instructions only say to mention
+   test data when the record labels it TEST; a follow-up should state the source exactly as recorded and recheck live.
+
+SmokeTest check 6 now also emits the interleaved pieces (expects one segment per speaker: "What happened to the paper
+account?" and "Nothing changed.") and presses End while the connection request is held (expects the late session
+ended with that reason). Check 6 run on its own: the first version **failed** 2 checks (the test sent the next reply
+within 1 s of the question, so it joined the previous reply; real turns are seconds apart); the test's timing was
+corrected. Full SmokeTest runs at 18:55–18:59 **errored** before check 6's transcript step: the test Chrome exited
+(browser disconnected, no page crash), also with a plain page load and none of the new code; a diagnostic full run
+at 19:01 passed that point. SmokeTest now logs page errors, crashes and browser disconnect to
+`browser-console.log`. Playwright's own Chromium is not installed (`SMOKE_BROWSER_CHANNEL=` cannot be used without an
+install). Frontend build OK; unit suite **185 tests, OK**.
+
+Full SmokeTest `smoke-20261203-190252`: **ERROR** after 113/113 passing checks; the test Chrome exited during check 6
+(7 of its checks had passed). Check 6 alone passed that point.
+
+### SmokeTest fix: test Chrome exiting (2026-12-03, AutoLoop)
+| Cycle | Inspected | Change | Result |
+|---|---|---|---|
+| 1 | `DEBUG=pw:browser`: Chrome exited with `exitCode=0, signal=null` (a normal exit, not a crash) 32 s after launch, ~2 s after a helper process started at Start voice | stand-in microphone without Web Audio (plain stand-in track) | **ERROR**, same point (`smoke-20261203-190506`): not the cause |
+| 2 | a test Chrome on a blank `data:` page, no app: headless **exited after 30.8 s and 31.4 s**; headed still running after 60 s | — (diagnosis) | cause: headless Google Chrome 158.0.8127.89 on this Mac exits about 31 s after it starts. Earlier full runs passed because the browser lived less than that; this round's waits in check 6 pushed the run past it. Why Chrome does this is not known |
+| 3 | — | a fresh browser for each check that loads its own page (checks 2 and 2b stay on check 1's page); per-check times are printed | **PASS 122/122** (`smoke-20261203-190834`, longest browser 19.2 s in check 3) and **PASS 122/122** again (`smoke-20261203-190920`) |
+
+Unit suite after the fix: **185 tests, OK**. The new check 6 items pass: four transcript segments on screen and in
+`voice_turns` ("What happened to the paper account?" and "Nothing changed." each one segment), and End pressed while
+connecting ends the late session ("ended before the connection opened").

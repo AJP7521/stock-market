@@ -32,7 +32,8 @@ The workstation can:
 - trade a long-only paper account (next-price fills, zero fees) and show realized and unrealized P&L history
 - ask an AI analyst about a captured chart image, have a second agent review the proposal, run a Python final check,
   and optionally apply approved decisions to the paper account
-- discuss a recorded decision by voice
+- discuss a recorded decision by voice: two-way real-time speech with OpenAI GPT-Live over WebRTC, or browser
+  speech with Claude as a fallback
 - chat with a trading assistant in a side panel that answers any question and, when asked what to do, recommends a
   checked buy / sell / close / hold / wait action for the paper account
 - run the whole workstation through one repeatable SmokeTest
@@ -46,7 +47,7 @@ The workstation can:
 | Frontend | Vue 3.5.45, Vite 8.3.7, TradingView Lightweight Charts 5.2.1 |
 | Market data | yfinance 1.8.0 `AsyncWebSocket` |
 | AI provider | Claude API (`anthropic` 2.8.0, model `claude-opus-5-5`) by default; OpenAI optional |
-| Speech | Browser Web Speech API in Google Chrome |
+| Speech | OpenAI GPT-Live (`gpt-live-1.1`) over WebRTC, called with Python's `urllib` (no SDK); fallback: browser Web Speech API in Google Chrome |
 | Browser tests | Playwright 1.65.1 (Python) driving Google Chrome |
 | CI | GitHub Actions (`.github/workflows/smoke.yml`) |
 
@@ -94,6 +95,8 @@ Full details, including failed attempts and AutoLoop cycles, are in `docs/verifi
 | Assistant tests | `python3 -m unittest backend.tests.test_assistant` | 7 tests, OK (rerun 2026-11-24) | test data, stubbed client |
 | Assistant in SmokeTest | `python3 -m backend.smoke` | PASS 102/102, including 9 assistant checks | test data, provider test double |
 | Live assistant chatbot | Prompt 18, side panel | WAIT, Python check passed, no order (2026-11-20 and 2026-11-25) | live model, **live Yahoo data** |
+| Live speech (WebRTC) in SmokeTest | `python3 -m backend.smoke` | PASS 122/122 twice (2026-12-03), including 16 live-speech checks | test data, **stand-in WebRTC**, live test double |
+| Live GPT-Live voice session | Prompt 19, browser pane, real microphone (2026-12-03) | 3 sessions; the paper-account answer matched SQLite; the chart answer was right on SMAs, crossover and analyst but called recorded Yahoo data "test"; transcript splitting and an unended session found and fixed | **live provider**, recorded decision |
 
 The SmokeTest uses an isolated temporary database, the labelled TESTSMA fixture, a test clock and a provider test
 double, so its results repeat. It starts FastAPI and Vite, drives headless Chrome through replay + SMA, Ask about
@@ -118,6 +121,9 @@ can ask anything: how the app works, what an indicator means, general trading qu
   The check is repeated at click time, and a second click returns the same order.
 - **Stored.** `assistant_sessions` and `assistant_turns` hold each question, answer, tool call and result, the
   recommendation, the Python check and any order ID.
+- **Definitions (Prompt 18A).** A read-only `get_action_definitions` tool answers "What does Wait mean?" with every
+  meaning the word has in the app (chart signal, analyst decision, SMA crossover rule, assistant recommendation) and
+  whether it can place a paper order. It gives no recommendation.
 
 **Live answers.** Start the `backend` launch configuration (real database, live feed) with `ANTHROPIC_API_KEY` in
 `.env`. The `backend-assistant-demo` configuration uses a labelled test double instead
@@ -138,11 +144,47 @@ change its answer. The Python check reported "no order needed", and no order was
 live chatbot video. An earlier live check (2026-11-20) also answered WAIT, and it correctly gave no recommendation for
 a general question about stop-loss orders.
 
+## Live speech (Prompt 19)
+
+The **Talk about a decision (voice)** panel holds a two-way, real-time spoken conversation about one recorded
+decision, using OpenAI GPT-Live over WebRTC. The Claude API has no audio, so this one part uses a second provider.
+
+- **Connection.** The browser opens the microphone, creates a WebRTC connection with a data channel (`oai-events`)
+  and sends its connection offer to FastAPI. FastAPI calls OpenAI (`POST /v1/live/sessions`) with the backend key
+  and returns only OpenAI's answer to the browser. The key never reaches the browser. Audio then flows directly
+  between the browser and OpenAI in both directions.
+- **Context.** The model's instructions contain a read-only record of the decision built from SQLite: the snapshot
+  (candle, SMAs, crossover, account), the analyst's proposal, the reviewer's verdict, Python's final check and the
+  paper outcome (order, fill, P&L), or a statement that no simulated trade happened. It has no tools and cannot look
+  anything up. When a question goes beyond the record, it says so and names the missing evidence.
+- **How it helps.** The student can ask aloud why the agents chose an action and what happened to the paper
+  account, and hear the answer at once, with follow-ups in the same session.
+- **Stored.** `voice_sessions` (with `transport` `webrtc_live`, the provider's session ID and the voice seconds used)
+  and `voice_turns` (transcript segments of both speakers).
+- **Ending.** End voice asks OpenAI to close the session, closes the connection and releases the microphone; a
+  denied microphone or a failed connection does the same and records why.
+- **Fallback.** The earlier browser-speech mode (Web Speech API + Claude, Prompt 13) can still be chosen in the panel.
+
+Tested with OpenAI mocked (unit tests), a stand-in WebRTC connection in the SmokeTest (check 6) and a **live
+session** with a real microphone on 2026-12-03 (decision #1: AAPL, crossover down, analyst wait, reviewer accept,
+manual question, no trade):
+
+- "What happened to the paper account?" → "Nothing changed. It stayed at one thousand dollars cash and zero shares
+  because this was a manual question and manual questions never place orders." This matches the record.
+- "Explain what the chart means" → the short SMA was slightly below the long SMA, a down crossover, and the analyst
+  suggested wait (correct), but it called the recorded Yahoo data a "test-price" snapshot (wrong). Open item.
+- Each session used about 15 seconds of voice time and ended with the provider's `close_requested`.
+- Found and fixed: the transcript was stored in pieces when the two speakers' text interleaved, and a session
+  stayed open when End voice was pressed while the connection was still being set up.
+
 ## Design decisions
 
-- **Claude is the default provider**; OpenAI is optional and has never been called live.
-- **Voice** uses the browser's Web Speech API instead of the prompt's WebRTC design, because the Claude API has no
-  audio. Chrome sends speech audio to Google. Recorded as a deviation.
+- **Claude is the default provider** for decisions, review, chart images and the chatbot; OpenAI is used live only
+  for GPT-Live speech.
+- **Voice** is two-way real-time speech with OpenAI GPT-Live over WebRTC (Prompt 19), because the Claude API has
+  no audio. FastAPI holds the key and exchanges the browser's connection offer; the model only reads the decision's
+  read-only record. The earlier browser-speech mode (Web Speech API + Claude, Prompt 13) stays as a fallback; in it
+  Chrome sends speech audio to Google.
 - **Automation on test data** trades only in the disposable `paper-test` account.
 - **Stored observations are never updated or deleted**; duplicates, revisions and late arrivals are kept and
   handled at read time (see `README.md`).
@@ -154,8 +196,15 @@ a general question about stop-loss orders.
   hours (9:30–16:00 ET).
 - Two simultaneous first connections to a brand-new database can fail once with "database is locked" (seen once at
   start-up; did not affect any check).
-- Not exercised live: an OpenAI call, a real microphone-permission denial (mocked only), automation on live Yahoo
-  data, live provider timeouts or refusals (mocked only).
+- Not exercised live: an OpenAI decision call, a real microphone-permission denial (mocked only), automation on live
+  Yahoo data, live provider timeouts or refusals (mocked only).
+- Live voice: the model once called recorded Yahoo data "test" data; the instructions should state the data source
+  exactly as recorded, then the check should be repeated live. The two fixes from the live session (transcript
+  grouping, End while connecting) are checked with the stand-in connection only.
+- Headless Google Chrome 158 on this Mac exits by itself about 31 s after it starts (cause unknown). The SmokeTest
+  therefore opens a fresh browser for each check (see `docs/verification.md`).
+- GPT-Live facts (endpoint, events, the 15 s billed at each session start) come from OpenAI's guides; the maximum
+  session length and per-minute price were not stated there.
 
 ## Further documentation
 

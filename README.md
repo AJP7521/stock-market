@@ -296,18 +296,31 @@ the response labels the market data source and the provider call separately.
 
 ### Talk about a decision (voice)
 
-The **Talk about a decision (voice)** panel lists recent decisions. Choose one and press **Start voice**: the browser
-asks for the microphone ("● Microphone active" while it is open), you ask a question aloud, and the answer is read
-back; ask follow-ups in the same session. **End voice** (or a denied microphone, a lost backend or a speech error)
-stops recognition and speech, releases the microphone and ends the session.
+The **Talk about a decision (voice)** panel lists recent decisions. Choose one, pick a **Mode** and press **Start
+voice**: the browser asks for the microphone ("● Microphone active" while it is open), you ask a question aloud and
+hear the answer; ask follow-ups in the same session. **End voice** (or a denied microphone, a lost connection or a
+speech error) closes the connection, releases the microphone and ends the session.
 
-The Claude API has no audio, so speech stays in the browser (Web Speech API): `SpeechRecognition` turns speech into
-text and `speechSynthesis` reads the reply. **Use Google Chrome**; Chrome sends the audio to Google's speech service.
-This differs from the prompt's WebRTC design (no audio is streamed to the model; each turn is speech → text → Claude →
-speech). FastAPI builds a read-only summary of the decision from SQLite (snapshot, analyst, reviewer, final check,
+**Live speech (default, Prompt 19): two-way real-time speech through OpenAI GPT-Live over WebRTC.** The browser adds
+the microphone to an `RTCPeerConnection`, opens the `oai-events` data channel and sends its connection offer to
+`POST /api/voice/live-sessions`. FastAPI builds the same read-only record of the decision (below) and exchanges the
+offer with OpenAI at `POST /v1/live/sessions` using `OPENAI_API_KEY` from `.env`; only the answer goes back to the
+browser, never the key. Your voice then streams to OpenAI and the model's spoken reply streams back, with no
+turn-by-turn round trip through FastAPI. The model has no tools and no delegation: it answers only from the record and
+names the missing evidence when a question goes beyond it. Transcript text arrives on the data channel, is shown under
+the panel and saved in `voice_turns` (status `transcript`); the provider's voice seconds and close reason are saved
+when the session ends. Settings: `LIVE_VOICE_MODEL` (default `gpt-live-1.1`), `LIVE_VOICE_VOICE` (empty: the provider
+default), `LIVE_VOICE_TIMEOUT_S` (20), `VOICE_MODE=live|browser` (the panel's first choice). Cost: OpenAI bills voice
+time, including 15 seconds when each session starts. Privacy: your voice and the (simulated) decision record go to
+OpenAI.
+
+**Browser speech + Claude (fallback, Prompt 13).** Speech stays in the browser (Web Speech API):
+`SpeechRecognition` turns speech into text and `speechSynthesis` reads the reply. **Use Google Chrome**; Chrome sends
+the audio to Google's speech service. Each turn is speech → text → Claude → speech. FastAPI builds a read-only summary of the decision from SQLite (snapshot, analyst, reviewer, final check,
 paper order, fill, P&L, account) and Claude answers only from it, naming the missing evidence when a question goes
 beyond it. Sessions and every turn are stored in `voice_sessions` and `voice_turns`. `DECISIONS_PROVIDER=test`
-replaces Claude with a labelled test double. A text box lets you type a question during a session.
+replaces Claude (browser mode) and OpenAI (live mode, a fake connection answer with no audio) with labelled test
+doubles. In browser mode a text box lets you type a question during a session.
 
 ### Paper automation (reviewed decisions → paper account)
 
@@ -606,7 +619,13 @@ fill or order; (3b) rule-mode automation on TESTRULE: the up crossover buys 2 @ 
 fills, and the stored `backtest_runs` / `backtest_fills` rows match a hand calculation ($941.50, −5.85%, buy and hold
 +20%, drawdown 23.26%), and the paper account is untouched; (5) the assistant side panel with the test double: "Should I
 buy or sell now?" gives BUY 1 that can be placed and no order until Place, Place creates one assistant order and a
-second click returns the same one, and a general question gets no recommendation card. It exits 1 if any expected result is missing, writes `test-results/smoke-<time>/report.md` (plus a
+second click returns the same one, and a general question gets no recommendation card; (6) live speech with a
+**stand-in WebRTC connection** in the test browser (no audio, no OpenAI) and the backend's live test double: the offer
+reaches FastAPI, the answer is applied, scripted transcripts appear on screen and in `voice_turns`, End voice sends
+`session.close`, closes the connection, releases the microphone and stores the usage, interleaved transcript pieces
+are stored as one segment per speaker, End pressed while connecting ends the late session, and a denied microphone
+stores nothing. Each check that loads its own page gets a fresh browser (headless Chrome 158 on this Mac exits about
+31 s after it starts). It exits 1 if any expected result is missing, writes `test-results/smoke-<time>/report.md` (plus a
 screenshot, logs and the database on failure), and stops the browser and every process it started, also on failure.
 `SMOKE_HEADED=1` shows the browser; `SMOKE_BROWSER_CHANNEL=` (empty) uses Playwright's own Chromium instead of Chrome.
 GitHub Actions runs the same command on every push (`.github/workflows/smoke.yml`), offline, without credentials.
@@ -615,7 +634,7 @@ The test clock (`POST /api/test/clock`) and runtime test-double answers (`POST /
 the backend runs with `TEST_FEED=on`; they are never active in normal use.
 
 Live checks stay separate, documented observations in `docs/verification.md`: live Yahoo data (Prompts 5–8), live
-Claude image decisions (Prompts 10A–11) and the voice conversation (Prompt 13).
+Claude image decisions (Prompts 10A–11) and the voice conversations (Prompts 13 and 19).
 
 Stop: press `Ctrl+C` in each terminal, or stop whatever is listening on the two ports:
 

@@ -28,6 +28,16 @@ What it does
        now?" -> BUY 1 with "can be placed" and no order yet; Place -> one paper order (origin assistant); Place again
        -> the same order; a general question gets an answer without a recommendation; "What does Wait mean?"
        (Prompt 18A) calls get_action_definitions and shows all four meanings with no recommendation or order.
+    6. Live speech (Prompt 19), STAND-IN WebRTC: the test browser replaces RTCPeerConnection and the microphone with a
+       scripted stand-in (no audio, no OpenAI); the backend's live test double returns a labelled fake SDP answer.
+       Start voice in Live mode -> the offer reaches FastAPI, the answer is applied, session.started shows "live",
+       scripted transcript deltas appear and are stored as voice_turns; End voice sends session.close, the
+       stand-in answers session.closed (17 s), the connection closes, the microphone is released and the session row
+       keeps the usage and reason; no order or fill is added. Interleaved transcript pieces give one segment per
+       speaker; End pressed while connecting ends the late session. A denied microphone shows a message and stores
+       nothing.
+* Opens a fresh headless browser for each check that loads its own page (headless Chrome 158 on this Mac exits about
+  31 s after it starts) and prints each check's duration.
 * Writes test-results/smoke-<time>/report.md (and a screenshot, logs and the database on failure), stops the browser
   and every process it started (also on failure), and exits 1 if any expected result is missing.
 
@@ -669,7 +679,146 @@ class Smoke:
                    page.get_by_test_id("assistant-rec").count())
         self.check(s, "still one assistant order after the definition question", 1, orders())
 
+    # ------------------------------------------------------------------ check 6
+    LIVE_STANDIN = """
+    (() => {
+      // SMOKE STAND-IN for WebRTC (Prompt 19): no audio, no network. Records what the panel does.
+      const t = window.__liveTest = { sent: [], offers: 0, answer: null, closed: false, pc: null, stream: null };
+      class StandInPC {
+        constructor() { t.pc = this; this.iceGatheringState = 'complete'; this.connectionState = 'new';
+                        this.localDescription = null; this.tracks = []; this.channel = null; }
+        addTrack(track) { this.tracks.push(track) }
+        addEventListener() {}
+        createDataChannel(label) {
+          const pc = this
+          this.channel = { label, readyState: 'open', onmessage: null,
+            send(m) { t.sent.push(m); if (JSON.parse(m).type === 'session.close')
+              setTimeout(() => pc.emit({ type: 'session.closed', reason: 'close_requested', usage: { seconds: 17 } }), 50) },
+            close() { this.readyState = 'closed' } }
+          return this.channel
+        }
+        emit(event) { this.channel?.onmessage?.({ data: JSON.stringify(event) }) }
+        async createOffer() { t.offers += 1; return { type: 'offer', sdp: 'v=0 s=SMOKE STAND-IN OFFER' } }
+        async setLocalDescription(d) { this.localDescription = d }
+        async setRemoteDescription(d) { t.answer = d; this.connectionState = 'connected';
+          setTimeout(() => this.emit({ type: 'session.started', session: { id: 'stand-in' } }), 50) }
+        close() { this.connectionState = 'closed'; t.closed = true }
+      }
+      window.RTCPeerConnection = StandInPC
+      navigator.mediaDevices.getUserMedia = async () => {
+        if (window.__denyMic) throw new DOMException('denied by the SmokeTest', 'NotAllowedError')
+        // A stand-in track: no Web Audio (starting the audio service made the test Chrome exit in full runs)
+        const track = { kind: 'audio', readyState: 'live', stop() { this.readyState = 'ended' } }
+        const stream = { getAudioTracks: () => [track], getTracks: () => [track] }
+        t.stream = stream
+        return stream
+      }
+    })()
+    """
+
+    def check_live_voice(self):
+        s = "6 live speech (stand-in WebRTC)"
+        page = self.page
+        trades = lambda: self.sql("SELECT (SELECT count(*) FROM paper_orders), (SELECT count(*) FROM paper_fills)")[0]
+        sessions = lambda: self.sql("SELECT count(*) FROM voice_sessions")[0][0] if self.sql(
+            "SELECT count(*) FROM sqlite_master WHERE name = 'voice_sessions'")[0][0] else 0
+        before = trades()
+        page.add_init_script(self.LIVE_STANDIN)
+        page.goto(f"{UI}/?symbol={AUTO}&interval=1m")
+        page.get_by_test_id("voice-decision").wait_for()
+        self.check(s, "Live mode is the default", "live", page.get_by_test_id("voice-mode").input_value())
+        self.check(s, "test double labelled on screen", True,
+                   "MOCK test double" in self.wait_text("voice-live-info", "MOCK"))
+        page.wait_for_function("document.querySelector('[data-testid=voice-decision]').value !== ''")
+        decision = int(page.get_by_test_id("voice-decision").input_value())
+        page.get_by_test_id("voice-start").click()
+        self.check(s, "session.started -> phase live", "live", self.wait_text("voice-phase", "live"))
+        self.check(s, "microphone active", True, "Microphone active" in self.text("voice-mic"))
+        live = page.evaluate("({answer: window.__liveTest.answer, label: window.__liveTest.pc.channel.label})")
+        self.check(s, "test-double SDP answer applied, data channel oai-events", ("answer", True, "oai-events"),
+                   (live["answer"]["type"], "TEST DOUBLE ANSWER" in live["answer"]["sdp"], live["label"]))
+        row = self.sql("SELECT decision_id, transport, call_kind, provider_session_id, summary_text FROM "
+                       "voice_sessions ORDER BY id DESC LIMIT 1")[0]
+        self.check(s, "session row (SQLite)", (decision, "webrtc_live", "mock", "test-live-1"), row[:4])
+        self.check(s, "record on screen = stored summary", True,
+                   page.get_by_test_id("voice-record").text_content().strip() == row[4].strip())
+        # Turns a second or more apart; the second exchange interleaves like the live session of 2026-12-03 (the
+        # student's final "?" arrives after the reply has started) and must still give one segment per speaker.
+        for turn in ((("input", "What did the agents "), ("input", "decide for this symbol?")),
+                     (("output", "The analyst proposed buy "), ("output", "and the reviewer accepted.")),
+                     (("input", "What happened to the paper "), ("input", "account")),
+                     (("output", "Nothing"), ("input", "?"), ("output", " changed."))):
+            for kind, delta in turn:
+                page.evaluate(f"window.__liveTest.pc.emit({{type: 'session.{kind}_transcript.delta', delta: {json.dumps(delta)}}})")
+            page.wait_for_timeout(1500)
+        shown = self.wait_text("voice-turns", "changed.")
+        self.check(s, "transcript segments on screen", True,
+                   all(x in shown for x in ("You: What did the agents decide for this symbol?",
+                                            "Assistant: The analyst proposed buy and the reviewer accepted.",
+                                            "You: What happened to the paper account?",
+                                            "Assistant: Nothing changed.")))
+        page.get_by_test_id("voice-end").click()
+        self.check(s, "End -> microphone released", True,
+                   "released" in self.wait_text("voice-mic-off", "released"))
+        end = page.evaluate("({sent: window.__liveTest.sent, closed: window.__liveTest.closed,"
+                            " tracks: window.__liveTest.stream.getTracks().map(t => t.readyState)})")
+        self.check(s, "session.close sent, connection closed, tracks ended",
+                   (['{"type":"session.close"}'], True, ["ended"]), (end["sent"], end["closed"], end["tracks"]))
+        sid = self.sql("SELECT id FROM voice_sessions ORDER BY id DESC LIMIT 1")[0][0]
+        deadline = time.time() + 5
+        while time.time() < deadline and self.sql("SELECT ended_ms FROM voice_sessions WHERE id = ?", (sid,))[0][0] is None:
+            time.sleep(0.2)
+        turns = self.sql("SELECT role, text, status FROM voice_turns WHERE session_id = ? ORDER BY id", (sid,))
+        self.check(s, "transcript turns stored (SQLite)", [
+            ("user", "What did the agents decide for this symbol?", "transcript"),
+            ("assistant", "The analyst proposed buy and the reviewer accepted.", "transcript"),
+            ("user", "What happened to the paper account?", "transcript"),
+            ("assistant", "Nothing changed.", "transcript")], [tuple(t) for t in turns])
+        self.check(s, "session ended with usage and reason (SQLite)",
+                   (17.0, "ended by the student (provider: close_requested)"),
+                   self.sql("SELECT usage_seconds, end_reason FROM voice_sessions WHERE id = ?", (sid,))[0])
+        # End pressed while FastAPI/OpenAI is still answering the offer: the late session is ended too
+        held = []
+        page.route("**/api/voice/live-sessions", lambda route: held.append(route))
+        page.get_by_test_id("voice-start").click()
+        deadline = time.time() + 10
+        while not held and time.time() < deadline:
+            page.wait_for_timeout(100)
+        page.get_by_test_id("voice-end").click()
+        self.wait_text("voice-mic-off", "released")
+        held[0].continue_()
+        page.wait_for_timeout(1500)
+        page.unroute("**/api/voice/live-sessions")
+        late = self.sql("SELECT ended_ms IS NOT NULL, end_reason FROM voice_sessions ORDER BY id DESC LIMIT 1")[0]
+        self.check(s, "End while connecting: the late session is ended (SQLite)",
+                   (1, "ended before the connection opened"), tuple(late))
+        # denied microphone: message, nothing stored
+        n = sessions()
+        page.evaluate("window.__denyMic = true")
+        page.get_by_test_id("voice-start").click()
+        self.check(s, "denied microphone message", True,
+                   "Microphone access was denied" in self.wait_text("voice-error", "denied"))
+        self.check(s, "denied microphone: no new session", n, sessions())
+        self.check(s, "no order or fill added", before, trades())
+
     # ------------------------------------------------------------------ run
+    def new_browser(self, console):
+        """Close the previous browser (if any) and open a fresh one with the console, error and close logging."""
+        if self.browser is not None:
+            try:
+                self.browser.close()
+            except Exception:
+                pass
+        channel = os.environ.get("SMOKE_BROWSER_CHANNEL", "chrome") or None
+        headless = os.environ.get("SMOKE_HEADED", "") != "1"
+        self.browser = self.pw.chromium.launch(channel=channel, headless=headless)
+        self.page = self.browser.new_page(viewport={"width": 1280, "height": 900})
+        self.page.set_default_timeout(15000)
+        self.page.on("console", lambda m: console.write(f"{m.type}: {m.text}\n"))
+        self.page.on("pageerror", lambda e: console.write(f"pageerror: {e}\n"))
+        self.page.on("crash", lambda *_: console.write("PAGE CRASHED\n"))
+        self.browser.on("disconnected", lambda *_: console.write("BROWSER DISCONNECTED\n"))
+
     def run(self) -> int:
         error = None
         try:
@@ -678,18 +827,21 @@ class Smoke:
             self.start_services()
             from playwright.sync_api import sync_playwright
             self.pw = sync_playwright().start()
-            channel = os.environ.get("SMOKE_BROWSER_CHANNEL", "chrome") or None
-            headless = os.environ.get("SMOKE_HEADED", "") != "1"
-            self.browser = self.pw.chromium.launch(channel=channel, headless=headless)
-            self.page = self.browser.new_page(viewport={"width": 1280, "height": 900})
-            self.page.set_default_timeout(15000)
             console = open(self.out / "browser-console.log", "w")
-            self.page.on("console", lambda m: console.write(f"{m.type}: {m.text}\n"))
-            for step in (self.check_replay_sma, self.check_ask_about_chart, self.check_image_decision,
-                         self.check_automation, self.check_rule_automation, self.check_backtest,
-                         self.check_assistant):
+            # A fresh browser for each check that loads its own page: on this Mac, headless Google Chrome 158 exits
+            # by itself about 31 s after it starts (2026-12-03), and one browser for the whole run outlived that.
+            # Checks 2 and 2b continue on check 1's page, so they share its browser.
+            steps = ((self.check_replay_sma, True), (self.check_ask_about_chart, False),
+                     (self.check_image_decision, False), (self.check_automation, True),
+                     (self.check_rule_automation, True), (self.check_backtest, True), (self.check_assistant, True),
+                     (self.check_live_voice, True))
+            for step, fresh in steps:
+                if fresh:
+                    self.new_browser(console)
                 print(f"- {step.__name__}", flush=True)
+                started = time.time()
                 step()
+                print(f"  ({time.time() - started:.1f} s)", flush=True)
         except Exception as exc:
             error = "".join(traceback.format_exception(exc))
             print(f"ERROR: {exc}", flush=True)

@@ -104,6 +104,7 @@ chartAdapter.js (UTC ISO -> UTCTimestamp) --> CandleChart.vue: candlestick + vol
 | SmokeTest: one command, temporary DB, FastAPI + Vite + headless Chrome (Playwright), four checks (4: backtest, Prompt 17), report, cleanup; GitHub Actions on push | `backend/smoke.py`, `.github/workflows/smoke.yml`, `backend/requirements-dev.txt` | exists |
 | Test controls (TEST_FEED=on only): fixed server clock, runtime test-double answers / failures; automation order size per Start | `backend/recorder.py` (`TEST_NOW_MS`), `backend/decisions.py` (`TEST_ANSWERS`), `backend/app.py` (`/api/test/clock`, `/api/test/provider`), `backend/automation.py` | exists |
 | Voice panel: decision picker, microphone (getUserMedia) indicator, Web Speech recognition + synthesis, End releases the microphone | `frontend/src/VoicePanel.vue` | exists |
+| Live speech (Prompt 19): Mode select (Live default, Browser fallback), WebRTC peer connection + `oai-events` data channel, remote audio, transcript segments, session.close on End; backend exchanges the offer with OpenAI GPT-Live (`POST /v1/live/sessions`, key in the backend only), labelled test double; `GET /api/voice/config`, `POST /api/voice/live-sessions`, `POST /api/voice/sessions/{id}/transcript` | `backend/live_voice.py`, `backend/voice.py`, `backend/app.py`, `frontend/src/VoicePanel.vue` | exists |
 | Image-only chart decision (Prompts 16, 16A): only the PNG, fixed instructions and a context line (capture time, interval, stale flag) go to the model; a position-context line from the snapshot's paper account (Prompt 16E: empty / open + direction / unknown); one question `chart_signal` with five values (empty: long / short; open: hold / exit; equal closes wait; stale, unclear or unknown position wait first); Python applies the same rule for comparison; stored in `image_decisions`; never a trade | `backend/image_decisions.py`, `/api/image-decisions*` | exists |
 | Unreachable backend (Prompt 16B): `backendFetch` (network failure or proxy 502/503/504 → `BackendUnreachable`), `createPoller` (catches failures, pause doubles to 30 s, normal interval after a success); header health retry reloads the live chart and WebSocket when the backend returns | `frontend/src/backend.js`, used by `App.vue`, `PaperPanel.vue`, `AutomationPanel.vue`, `IndicatorPanel.vue` | exists |
 | chart_signal scenario comparison (Prompt 16F): 16 scenarios on the TESTSIG fixture through the real panel; outgoing question vs the approved JSON in `prompts/16e…`, context, display vs SQLite vs a hand-written table; test double or `--live` | `backend/compare_chart_signal.py` (reuses `Smoke` services via `backend_env()`), `backend/fixtures.py` (`signal`) | exists |
@@ -331,7 +332,30 @@ VoicePanel: choose decision -> Start voice
         speechSynthesis.speak(reply) -> listen again (follow-up in the same session)
   End voice / error: recognition.abort, speechSynthesis.cancel, every track.stop() (microphone released),
         POST /api/voice/sessions/{id}/end
-Deviation from the prompt: no WebRTC audio stream to a model (the Claude API has no audio).
+Browser speech is the fallback mode since Prompt 19 (below).
+```
+
+## Live speech path (Prompt 19)
+
+```
+VoicePanel (Mode: Live) -> getUserMedia(audio)  (denied -> message, no session)       "● Microphone active"
+  RTCPeerConnection + mic track + data channel "oai-events" -> createOffer -> ICE gathering (10 s at most)
+  POST /api/voice/live-sessions {decision_id, sdp}
+FastAPI voice.start_live_session(): voice.record() READ-ONLY summary (same as browser mode)
+  -> voice_sessions row (transport 'webrtc_live')
+  -> live_voice.OpenAILive.create(): POST {OPENAI_BASE_URL}/live/sessions, Bearer OPENAI_API_KEY (backend only)
+       {session: {model: LIVE_VOICE_MODEL, instructions: INSTRUCTIONS + LIVE_RULES + summary}, transport: {webrtc, sdp}}
+     <- 201 {session.id, transport.sdp}   (no tools, no delegation)
+     failure -> session ended "live connection failed: ..." -> HTTP 424 {message, session_id} -> mic released
+  -> provider_session_id stored -> {session, record, sdp: answer}  (the key never leaves the backend)
+Browser: setRemoteDescription(answer) -> audio both ways directly with OpenAI -> <audio autoplay> plays the reply
+  data channel: session.started -> phase "live"; session.input_transcript.delta / session.output_transcript.delta
+    -> on screen; a change of speaker finishes a segment -> POST /api/voice/sessions/{id}/transcript
+    -> voice_turns (role user|assistant, status 'transcript'); session.usage.updated -> seconds on screen; error -> message
+End voice / lost connection: send session.close -> wait for session.closed (15 s at most; usage, reason)
+  -> close channel and connection -> every track.stop() -> POST /end {reason, usage_seconds}
+Test double (DECISIONS_PROVIDER=test): live_voice.TestDoubleLive returns a labelled fake SDP answer, no network.
+SmokeTest check 6 replaces RTCPeerConnection and getUserMedia in the test browser with a scripted stand-in.
 ```
 
 ## Chart-only decision path (Prompts 16, 16A, 16C, 16D, 16E)
@@ -479,5 +503,5 @@ Backtests never write the paper tables: the simulated account exists only in the
 |---|---|---|---|---|
 | `automation_state` | strategy + symbol + interval | `account_id`, `short`, `long`, `order_size`, `mode` (ai / rule; 17A), `enabled`, `generation`, `started_ms`, `stopped_ms` | `key` | `automation.start/stop` |
 | `automation_runs` | analysed candle | `account_id`, `strategy`, `symbol`, `interval`, `candle_ts`, `generation`, `status`, `reason`, `snapshot_id`, `decision_id` (NULL in rule mode), `order_id`, `fill_id`, `mode` (17A), `rule_action` (buy / close / hold / wait; 17A) | `UNIQUE (account_id, strategy, symbol, interval, candle_ts)` | `automation` |
-| `voice_sessions` | voice session | `decision_id`, `provider`, `model`, `call_kind`, `summary_text` (the read-only record), `ended_ms`, `end_reason` | `id` | `voice` |
-| `voice_turns` | spoken question or reply | `session_id`, `role`, `text`, `model`, `latency_ms`, `status` | `id` | `voice` |
+| `voice_sessions` | voice session | `decision_id`, `provider`, `model`, `call_kind`, `summary_text` (the read-only record), `ended_ms`, `end_reason`, `transport` (`browser_speech` or `webrtc_live`, Prompt 19), `provider_session_id` (live: the provider's opaque ID), `usage_seconds` (live: voice seconds at `session.closed`) | `id` | `voice` |
+| `voice_turns` | spoken question or reply | `session_id`, `role`, `text`, `model`, `latency_ms`, `status` (browser mode: `ok`, `provider_error`, `timeout`, `refusal`; live mode: `transcript`) | `id` | `voice` |

@@ -12,6 +12,11 @@ the student's speech into text, speech synthesis reads the reply aloud). This mo
                               earlier turns as history; the reply is saved with its model and latency
   end_session()               marks the session ended (the browser releases the microphone itself)
 
+Live mode (Prompt 19): start_live_session() stores a session with transport 'webrtc_live' and exchanges the
+browser's WebRTC offer with OpenAI GPT-Live (backend/live_voice.py) using the same frozen summary; the browser posts
+the live transcript segments back with add_transcript() (voice_turns status 'transcript'), and end_session() keeps
+the provider's usage seconds and close reason.
+
 The model gets no tools and no database access: it can only read the summary text. When a question goes beyond
 the record, it is told to say so and name the missing evidence. DECISIONS_PROVIDER=test uses a labelled
 deterministic test double instead of Claude (call_kind 'mock').
@@ -35,7 +40,10 @@ CREATE TABLE IF NOT EXISTS voice_sessions (
     summary_text  TEXT NOT NULL,           -- the read-only record the model was given
     created_ms    INTEGER NOT NULL,
     ended_ms      INTEGER,
-    end_reason    TEXT
+    end_reason    TEXT,
+    transport     TEXT NOT NULL DEFAULT 'browser_speech',   -- 'browser_speech' (Web Speech + Claude) | 'webrtc_live'
+    provider_session_id TEXT,              -- live mode: the provider's opaque session ID
+    usage_seconds REAL                     -- live mode: voice seconds the provider reported at session.closed
 );
 CREATE TABLE IF NOT EXISTS voice_turns (
     id            INTEGER PRIMARY KEY,
@@ -45,7 +53,8 @@ CREATE TABLE IF NOT EXISTS voice_turns (
     created_ms    INTEGER NOT NULL,
     model         TEXT,
     latency_ms    INTEGER,
-    status        TEXT                     -- assistant turns: ok | provider_error | timeout | refusal
+    status        TEXT                     -- assistant turns: ok | provider_error | timeout | refusal;
+                                           -- live mode: 'transcript' (both roles)
 );
 """
 
@@ -65,8 +74,21 @@ class VoiceError(ValueError):
     pass
 
 
+_ADDED_COLUMNS = {"transport": "TEXT NOT NULL DEFAULT 'browser_speech'", "provider_session_id": "TEXT",
+                  "usage_seconds": "REAL"}
+
+
 def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    have = {r[1] for r in conn.execute("PRAGMA table_info(voice_sessions)")}
+    for col, decl in _ADDED_COLUMNS.items():          # databases made before Prompt 19
+        if col not in have:
+            try:
+                conn.execute(f"ALTER TABLE voice_sessions ADD COLUMN {col} {decl}")
+            except sqlite3.OperationalError as exc:   # another connection added it first
+                if "duplicate column" not in str(exc):
+                    raise
+    conn.commit()
 
 
 def _money(v) -> str:
@@ -232,7 +254,8 @@ def get_session(conn, session_id: int) -> dict | None:
     return {"session_id": s["id"], "decision_id": s["decision_id"], "provider": s["provider"], "model": s["model"],
             "call_kind": s["call_kind"], "summary_text": s["summary_text"], "created_at": iso_ms(s["created_ms"]),
             "ended_at": iso_ms(s["ended_ms"]) if s["ended_ms"] else None, "end_reason": s["end_reason"],
-            "turns": turns}
+            "transport": s["transport"], "provider_session_id": s["provider_session_id"],
+            "usage_seconds": s["usage_seconds"], "turns": turns}
 
 
 def ask(conn, session_id: int, question: str, provider) -> dict:
@@ -242,6 +265,8 @@ def ask(conn, session_id: int, question: str, provider) -> dict:
         raise VoiceError(f"no voice session {session_id}")
     if session["ended_at"]:
         raise VoiceError(f"voice session {session_id} has ended")
+    if session["transport"] != "browser_speech":
+        raise VoiceError(f"voice session {session_id} is a live session; its turns arrive as transcripts")
     question = question.strip()
     if not question:
         raise VoiceError("no question was heard")
@@ -266,15 +291,68 @@ def ask(conn, session_id: int, question: str, provider) -> dict:
             "error": out.get("error"), "model": out["model"], "call_kind": provider.call_kind, "latency_ms": latency}
 
 
-def end_session(conn, session_id: int, reason: str = "ended by the student") -> dict:
+def end_session(conn, session_id: int, reason: str = "ended by the student",
+                usage_seconds: float | None = None) -> dict:
     session = get_session(conn, session_id)
     if session is None:
         raise VoiceError(f"no voice session {session_id}")
     if not session["ended_at"]:
         with conn:
-            conn.execute("UPDATE voice_sessions SET ended_ms = ?, end_reason = ? WHERE id = ?",
-                         (now_ms(), reason[:200], session_id))
+            conn.execute("UPDATE voice_sessions SET ended_ms = ?, end_reason = ?, usage_seconds = ? WHERE id = ?",
+                         (now_ms(), reason[:200], usage_seconds, session_id))
     return get_session(conn, session_id)
+
+
+# --------------------------------------------------------------------------- live mode (Prompt 19)
+
+def live_instructions(summary: str) -> str:
+    from backend.live_voice import LIVE_RULES
+    return INSTRUCTIONS.replace("\n\nRECORD\n", "\n" + LIVE_RULES + "\nRECORD\n") + summary
+
+
+def start_live_session(conn, decision_id: int, offer_sdp: str, live_provider) -> dict:
+    """Store a live session and exchange the browser's WebRTC offer. On failure the session is ended with the
+    reason and LiveVoiceError is raised with the session ID attached (exc.session_id)."""
+    from backend.live_voice import LiveVoiceError
+    ensure_schema(conn)
+    if not offer_sdp.strip():
+        raise VoiceError("no WebRTC offer was sent")
+    rec = record(conn, decision_id)
+    with conn:
+        sid = conn.execute("INSERT INTO voice_sessions (decision_id, provider, model, call_kind, summary_text, "
+                           "created_ms, transport) VALUES (?, ?, ?, ?, ?, ?, 'webrtc_live')",
+                           (decision_id, live_provider.name, live_provider.model, live_provider.call_kind,
+                            rec["summary_text"], now_ms())).lastrowid
+    try:
+        answer = live_provider.create(offer_sdp, live_instructions(rec["summary_text"]))
+    except LiveVoiceError as exc:
+        end_session(conn, sid, f"live connection failed: {exc}")
+        exc.session_id = sid
+        raise
+    with conn:
+        conn.execute("UPDATE voice_sessions SET provider_session_id = ? WHERE id = ?",
+                     (answer["provider_session_id"], sid))
+    return {**get_session(conn, sid), "record": rec, "sdp": answer["sdp"]}
+
+
+def add_transcript(conn, session_id: int, role: str, text: str) -> dict:
+    """Save one transcript segment of a live session (what the student said or what the model said aloud)."""
+    session = get_session(conn, session_id)
+    if session is None:
+        raise VoiceError(f"no voice session {session_id}")
+    if session["transport"] != "webrtc_live":
+        raise VoiceError(f"voice session {session_id} is not a live session")
+    if role not in ("user", "assistant"):
+        raise VoiceError("role must be user or assistant")
+    text = text.strip()
+    if not text:
+        raise VoiceError("empty transcript")
+    with conn:
+        tid = conn.execute("INSERT INTO voice_turns (session_id, role, text, created_ms, model, status) "
+                           "VALUES (?, ?, ?, ?, ?, 'transcript')",
+                           (session_id, role, text, now_ms(), session["model"] if role == "assistant" else None)
+                           ).lastrowid
+    return {"turn_id": tid, "session_id": session_id, "role": role, "text": text}
 
 
 def recent_decisions(conn, limit: int = 30) -> list[dict]:

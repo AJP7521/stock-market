@@ -26,6 +26,7 @@ from backend import automation  # noqa: E402  (also registers the simulator's pr
 from backend import assistant  # noqa: E402
 from backend import backtest  # noqa: E402
 from backend import voice  # noqa: E402
+from backend import live_voice  # noqa: E402
 from backend.chart_images import ImageRejected, stored_path
 from backend.decisions import create_snapshot, decide, get_decision, load_snapshot, make_provider
 from backend.image_decisions import decide_image, get_image_decision, list_image_decisions
@@ -902,15 +903,60 @@ def voice_turn(session_id: int, body: VoiceTurnIn) -> dict:
 
 class VoiceEndIn(BaseModel):
     reason: str = "ended by the student"
+    usage_seconds: float | None = Field(default=None, ge=0)   # live mode: from the provider's session.closed
 
 
 @app.post("/api/voice/sessions/{session_id}/end")
 def voice_end(session_id: int, body: VoiceEndIn) -> dict:
     conn = _paper_conn()
     try:
-        return voice.end_session(conn, session_id, body.reason)
+        return voice.end_session(conn, session_id, body.reason, body.usage_seconds)
     except voice.VoiceError as exc:
         raise HTTPException(404, str(exc)) from None
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- live speech over WebRTC (Prompt 19)
+
+@app.get("/api/voice/config")
+def voice_config() -> dict:
+    """Default voice mode and the live provider/model (labelled test double or live); never the key."""
+    return live_voice.config()
+
+
+class LiveVoiceIn(BaseModel):
+    decision_id: int
+    sdp: str = Field(min_length=1, max_length=100_000)   # the browser's WebRTC offer
+
+
+@app.post("/api/voice/live-sessions", status_code=201)
+def voice_live_start(body: LiveVoiceIn) -> dict:
+    """Exchange the browser's offer with OpenAI GPT-Live; the backend holds the key, the browser gets the answer."""
+    conn = _paper_conn()
+    try:
+        return voice.start_live_session(conn, body.decision_id, body.sdp, live_voice.make_live_provider())
+    except voice.VoiceError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except live_voice.LiveVoiceError as exc:
+        # 424, not 502: the frontend treats a 502 from the dev proxy as "backend unreachable"
+        raise HTTPException(424, {"message": str(exc), "session_id": getattr(exc, "session_id", None)}) from None
+    finally:
+        conn.close()
+
+
+class TranscriptIn(BaseModel):
+    role: Literal["user", "assistant"]
+    text: str = Field(min_length=1, max_length=4000)
+
+
+@app.post("/api/voice/sessions/{session_id}/transcript", status_code=201)
+def voice_transcript(session_id: int, body: TranscriptIn) -> dict:
+    conn = _paper_conn()
+    try:
+        return voice.add_transcript(conn, session_id, body.role, body.text)
+    except voice.VoiceError as exc:
+        raise HTTPException(409, str(exc)) from None
     finally:
         conn.close()
 
