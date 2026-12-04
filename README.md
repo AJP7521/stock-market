@@ -228,6 +228,11 @@ indicator means, a general trading question, or "Should I buy or sell now?". Ans
 data through read-only tools (market state, paper account, the crossover rule's current action, a backtest, recent AI
 decisions); expand **Data used** under an answer to see every tool call and result.
 
+Ask what a word means, for example "What does Wait mean?", and the assistant reads the app's own definitions
+(Prompt 18A). The same word can mean different things in different parts of the app: the chart signal (long, short,
+hold, exit, wait), the analyst decision, the SMA crossover rule and the assistant's own recommendation. The answer
+names each meaning and whether it can place a paper order (`short` never can: the account is long only).
+
 When you ask what to do, the answer includes a **recommendation for the paper account**:
 - an action (buy, sell, close, hold or wait) and a quantity
 - a confidence, which is the model's own estimate

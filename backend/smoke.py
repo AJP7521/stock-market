@@ -26,7 +26,8 @@ What it does
        the panel labels the data as TEST and lists what the result leaves uncertain.
     5. Trading assistant (Prompt 18), test double, TESTBT at 15:17:20: open the side panel, ask "Should I buy or sell
        now?" -> BUY 1 with "can be placed" and no order yet; Place -> one paper order (origin assistant); Place again
-       -> the same order; a general question gets an answer without a recommendation.
+       -> the same order; a general question gets an answer without a recommendation; "What does Wait mean?"
+       (Prompt 18A) calls get_action_definitions and shows all four meanings with no recommendation or order.
 * Writes test-results/smoke-<time>/report.md (and a screenshot, logs and the database on failure), stops the browser
   and every process it started (also on failure), and exits 1 if any expected result is missing.
 
@@ -652,6 +653,21 @@ class Smoke:
         self.wait_text("assistant-log", "stop-loss order? |")
         self.check(s, "general question: no new recommendation card", 1,
                    page.get_by_test_id("assistant-rec").count())
+        # Prompt 18A: a definition question uses get_action_definitions and shows every meaning of "wait"
+        page.get_by_test_id("assistant-input").fill("What does Wait mean?")
+        page.get_by_test_id("assistant-send").click()
+        shown = self.wait_text("assistant-log", "Test double definitions")
+        self.check(s, "wait: all four meanings on screen", True,
+                   all(c in shown for c in ("chart signal", "analyst decision", "SMA crossover rule",
+                                            "assistant recommendation")))
+        last = self.sql("SELECT tool_calls_json, recommendation_json FROM assistant_turns WHERE role = 'assistant' "
+                        "ORDER BY id DESC LIMIT 1")
+        calls = json.loads(last[0][0]) if last else []
+        self.check(s, "definitions tool called, no recommendation (SQLite)", (["get_action_definitions"], None),
+                   ([c["name"] for c in calls], last[0][1] if last else "missing"))
+        self.check(s, "definition question: no new recommendation card", 1,
+                   page.get_by_test_id("assistant-rec").count())
+        self.check(s, "still one assistant order after the definition question", 1, orders())
 
     # ------------------------------------------------------------------ run
     def run(self) -> int:

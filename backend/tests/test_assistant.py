@@ -120,6 +120,59 @@ class AssistantTests(unittest.TestCase):
         with mock.patch.object(recorder, "TEST_NOW_MS", NOW + 600_000):
             self.assertIn("latest observation younger than 300 s", self.failed(self.check(action="buy", quantity=1)))
 
+    # ------------------------------------------------------------------ Prompt 18A: action definitions
+    def test_wait_has_one_meaning_per_context_and_none_places_an_order(self):
+        from backend.decisions import ACTIONS as ANALYST
+        from backend.image_decisions import SIGNAL_QUESTION
+        entries = A.action_definitions("Wait")["definitions"]["wait"]
+        by_context = {e["context"]: e for e in entries}
+        self.assertEqual(list(by_context), ["chart signal", "analyst decision", "SMA crossover rule",
+                                            "assistant recommendation"])
+        chart_wait = next(c["description"] for c in SIGNAL_QUESTION["choices"] if c["value"] == "wait")
+        self.assertEqual(by_context["chart signal"]["definition"], chart_wait)       # exactly what the model is told
+        self.assertEqual(by_context["analyst decision"]["definition"], ANALYST["wait"])
+        self.assertFalse(any(e["places_paper_order"] for e in entries))
+
+    def test_long_and_short_are_chart_readings_only(self):
+        d = A.action_definitions()["definitions"]
+        self.assertEqual(list(d), list(A.DEFINITION_TERMS))                         # no term -> every term
+        for term in ("long", "short", "exit"):
+            self.assertEqual([(e["context"], e["places_paper_order"]) for e in d[term]], [("chart signal", False)])
+        self.assertEqual({e["context"]: e["places_paper_order"] for e in d["buy"]},
+                         {"analyst decision": True, "SMA crossover rule": True, "assistant recommendation": True})
+        self.assertEqual({e["context"] for e in d["sell"]}, {"analyst decision", "assistant recommendation"})
+
+    def test_rule_definitions_match_rule_action(self):
+        from backend.automation import rule_action
+        for crossover, held in (("up", 0), ("down", 3), ("none", 3), ("up", 3), ("none", 0), ("down", 0)):
+            action, _ = rule_action({"indicators": {"crossover_at_candle": crossover, "sma_short_window": 2,
+                                                    "sma_long_window": 4},
+                                     "account": {"position": held, "order_size": 1}})
+            self.assertIn(action, A.RULE_MEANINGS, (crossover, held))
+
+    def test_unknown_term_is_an_error_the_model_can_read(self):
+        self.assertIn("unknown term 'stop'", A.action_definitions("stop")["error"])
+        self.assertEqual(A.run_tool(self.conn, self.session, "get_action_definitions", {"term": "stop"})["error"][:12],
+                         "unknown term")
+
+    def test_definition_question_uses_the_tool_with_no_recommendation_or_order(self):
+        before = self.conn.total_changes
+        t = self.ask("What does Wait mean?")
+        self.assertEqual([(c["name"], c["input"]) for c in t["tool_calls"]],
+                         [("get_action_definitions", {"term": "wait"})])
+        self.assertIsNone(t["recommendation"])
+        for context in ("chart signal", "analyst decision", "SMA crossover rule", "assistant recommendation"):
+            self.assertIn(context, t["text"])
+        self.assertEqual(self.conn.total_changes - before, 2)                       # only the two chat turns
+        hold = self.ask("What does hold mean?")                                     # "hold" is not a request to act
+        self.assertIsNone(hold["recommendation"])
+        self.assertEqual(self.orders(), 0)
+
+    def test_tool_is_offered_to_claude(self):
+        tool = next(t for t in A.TOOLS if t["name"] == "get_action_definitions")
+        self.assertNotIn("required", tool["input_schema"])                          # term is optional
+        self.assertIn("get_action_definitions", A.INSTRUCTIONS)
+
     # ------------------------------------------------------------------ Claude loop with a stubbed client
     def test_claude_loop_runs_tools_then_returns_give_answer(self):
         tool_use = SimpleNamespace(type="tool_use", name="get_account", input={"symbol": SYM}, id="tu1")

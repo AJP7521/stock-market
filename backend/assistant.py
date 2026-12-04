@@ -13,6 +13,8 @@ its own confidence estimate, reasons with evidence, the case against and what wo
     get_strategy_signal   what the fixed SMA crossover rule would do now (automation.rule_action, no snapshot stored)
     run_backtest          backtest.run_backtest (stores a simulated run only)
     get_recent_ai_decisions  recent analyst / reviewer decisions and chart-only answers for the symbol
+    get_action_definitions   what long, short, wait, hold, exit, buy, sell or close means in each part of the app
+                          (Prompt 18A): read from the constants the analyst and chart questions use; no model call
     give_answer           the final answer (reply + optional recommendation); ends the turn
 
   Python check (check_recommendation), against the account at the time of the check:
@@ -35,7 +37,8 @@ import time
 from backend import backtest
 from backend.automation import rule_action
 from backend.candles import iso_ms
-from backend.decisions import CLAUDE_DEFAULT_MODEL
+from backend.decisions import ACTIONS as ANALYST_ACTIONS, CLAUDE_DEFAULT_MODEL
+from backend.image_decisions import SIGNAL_QUESTION
 from backend.indicator_store import list_configs
 from backend.indicators import configured_values, sma_crossover, validate_windows
 from backend.paper import account_state, execute
@@ -93,6 +96,10 @@ evidence, the strongest case against, and what would change your mind. Never cla
 so first when the data is labelled TEST or synthetic, or is stale. The account is long only: it cannot sell short.
 If the student asks about real money, say this is a simulation and not personal financial advice.
 
+When the student asks what an action or signal means (long, short, wait, hold, exit, buy, sell, close), call
+get_action_definitions and explain every meaning it returns, naming the part of the app each meaning belongs to and
+whether it can place a paper order. Do not merge different meanings into one.
+
 Always finish by calling give_answer exactly once. Include a recommendation only when the student asked what to do."""
 
 TOOLS = [
@@ -126,6 +133,12 @@ TOOLS = [
      "description": "Recent analyst/reviewer decisions and chart-only answers for a symbol.",
      "input_schema": {"type": "object", "properties": {"symbol": {"type": "string"}, "timeframe": {"type": "string"}},
                       "required": ["symbol", "timeframe"]}},
+    {"name": "get_action_definitions",
+     "description": "What an action or signal word means in each part of this app: the chart signal (image-only "
+                    "decision), the analyst decision, the fixed SMA crossover rule and your own recommendation. Each "
+                    "entry says whether that meaning can place a paper order. Omit term for every term.",
+     "input_schema": {"type": "object", "properties": {
+         "term": {"type": "string", "description": "One word, e.g. wait, long, short, hold, exit, buy, sell, close"}}}},
     {"name": "give_answer",
      "description": "Your final answer to the student. Call exactly once, at the end. Include recommendation only "
                     "when the student asked what to do.",
@@ -256,6 +269,62 @@ def recent_ai(conn, symbol: str, timeframe: str) -> dict:
     return out
 
 
+# The four places an action word is used (Prompt 18A). Chart and analyst texts come from the constants their model
+# questions use, so a definition here is exactly what that model is told.
+RULE_MEANINGS = {
+    "buy": "An upward SMA crossover at the latest completed candle and no shares held: buy the order size.",
+    "close": "A downward SMA crossover at the latest completed candle with shares held: sell the whole position.",
+    "hold": "Shares are held and there is no downward crossover at the latest completed candle: keep the position, "
+            "no order.",
+    "wait": "No upward crossover and no shares held: stay flat, no order.",
+}
+ASSISTANT_MEANINGS = {
+    "buy": "Recommend buying a whole number of shares for the paper account. Needs enough cash.",
+    "sell": "Recommend selling part of the open position. Needs at least that many shares.",
+    "close": "Recommend selling the whole open position.",
+    "hold": "Recommend keeping the open position unchanged. No order.",
+    "wait": "Recommend doing nothing now. No order.",
+}
+DEFINITION_CONTEXTS = [
+    {"context": "chart signal", "component": "image-only chart decision (Prompt 16E, backend/image_decisions.py)",
+     "meanings": {c["value"]: c["description"] for c in SIGNAL_QUESTION["choices"]},
+     "orders": lambda term: (False, "A chart signal is a reading of the chart only; it never places a paper order.")},
+    {"context": "analyst decision", "component": "analyst and reviewer (Prompts 10-12, backend/decisions.py)",
+     "meanings": dict(ANALYST_ACTIONS),
+     "orders": lambda term: (term in ("buy", "sell", "close"),
+                             "Placed only by paper automation (AI mode) after the reviewer accepts and Python's final "
+                             "check passes." if term in ("buy", "sell", "close") else "No order.")},
+    {"context": "SMA crossover rule", "component": "fixed rule (Prompt 17A, automation.rule_action)",
+     "meanings": RULE_MEANINGS,
+     "orders": lambda term: (term in ("buy", "close"),
+                             "Placed by paper automation in rule mode." if term in ("buy", "close") else "No order.")},
+    {"context": "assistant recommendation", "component": "this trading assistant (Prompt 18)",
+     "meanings": ASSISTANT_MEANINGS,
+     "orders": lambda term: (term in ("buy", "sell", "close"),
+                             "Placed only when the student clicks \"Place this paper order\" and the Python check "
+                             "passes." if term in ("buy", "sell", "close") else "No order.")},
+]
+DEFINITION_TERMS = ("long", "short", "wait", "hold", "exit", "buy", "sell", "close")
+
+
+def action_definitions(term: str | None = None) -> dict:
+    """Every meaning of an action word in the app, by context. Read-only; no model call."""
+    word = (term or "").strip().lower()
+    if word and word not in DEFINITION_TERMS:
+        return {"error": f"unknown term {term!r}; known terms: {', '.join(DEFINITION_TERMS)}"}
+    out = {}
+    for t in ([word] if word else DEFINITION_TERMS):
+        entries = []
+        for c in DEFINITION_CONTEXTS:
+            if t in c["meanings"]:
+                can, how = c["orders"](t)
+                entries.append({"context": c["context"], "component": c["component"], "definition": c["meanings"][t],
+                                "places_paper_order": can, "order_note": how})
+        out[t] = entries
+    return {"definitions": out, "simulated": True,
+            "note": "The paper account is long only: it can buy, sell and close, never sell short."}
+
+
 def run_tool(conn, session: dict, name: str, args: dict, feed_status=None) -> dict:
     """Execute one tool call; errors come back as {"error": ...} so the model can continue."""
     sym = (args.get("symbol") or session["symbol"]).upper()
@@ -272,6 +341,8 @@ def run_tool(conn, session: dict, name: str, args: dict, feed_status=None) -> di
             return backtest_tool(conn, sym, tf, short, long)
         if name == "get_recent_ai_decisions":
             return recent_ai(conn, sym, tf)
+        if name == "get_action_definitions":
+            return action_definitions(args.get("term"))
         return {"error": f"unknown tool {name}"}
     except (ValueError, KeyError) as exc:
         return {"error": str(exc)}
@@ -370,12 +441,22 @@ class ClaudeAssistant:
 
 class TestDoubleAssistant:
     """ASSISTANT TEST DOUBLE (DECISIONS_PROVIDER=test): no network. Calls the real tools in a fixed order; for a
-    question about what to do, recommends the crossover rule's action (buy 1 / close / hold / wait)."""
+    question about what to do, recommends the crossover rule's action (buy 1 / close / hold / wait). A question
+    about what a word means (Prompt 18A) calls get_action_definitions and lists the meanings, with no
+    recommendation."""
 
     name, call_kind, model = "test-double", "mock", "test-double"
 
     def respond(self, system: str, history: list[dict], call_tool) -> dict:
         question = history[-1]["content"]
+        words = question.lower().replace("?", " ").replace(".", " ").replace('"', " ").split()
+        if any(w in words for w in ("mean", "means", "meaning", "define", "definition")):
+            term = next((w for w in words if w in DEFINITION_TERMS), None)
+            found = call_tool("get_action_definitions", {"term": term} if term else {})
+            lines = [f"{t}: " + " | ".join(f"{e['context']}: {e['definition']}" for e in entries)
+                     for t, entries in found.get("definitions", {}).items()]
+            return {"status": "ok", "model": self.model, "answer": {
+                "reply": "Test double definitions. " + " || ".join(lines), "recommendation": None}}
         market = call_tool("get_market_state", {})
         acct = call_tool("get_account", {})
         asks = any(w in question.lower() for w in ("buy", "sell", "should", "action", "close", "hold"))

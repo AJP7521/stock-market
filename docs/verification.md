@@ -1330,3 +1330,21 @@ frontend `frontend`, both started from the browser pane; no console errors. AAPL
 The panel text of this live reply contained no raw `**` or `- ` Markdown markers (read from the page's text, not a screenshot).
 Unit tests rerun the same day: `python3 -m unittest backend.tests.test_assistant` → **7 tests, OK**.
 Screen recording of this session added as `docs/media/live-chatbot.mov` (1 min 5 s, 31.1 MB) and linked from `report.md`.
+
+## Prompt 18A · Assistant tool: action definitions (2026-12-01)
+
+New: `get_action_definitions` in `backend/assistant.py` (`action_definitions`, `DEFINITION_CONTEXTS`,
+`RULE_MEANINGS`, `ASSISTANT_MEANINGS`), an instruction telling Claude to use it, and test-double support for
+"mean / define / definition" questions. Chart-signal and analyst definitions are read from
+`image_decisions.SIGNAL_QUESTION` and `decisions.ACTIONS`. No schema change, no new route, no frontend change, no
+dependency change. **No live Claude call was made**: all checks below use the test double (**test data**, TESTBT).
+
+### Mocked checks (test double, **test data**)
+| Check | Command | Expected | Observed |
+|---|---|---|---|
+| Assistant tests, 6 new: "wait" has 4 meanings (chart, analyst, rule, assistant), the chart and analyst texts equal the model-question constants, none places an order; long/short/exit are chart readings only; no term returns all 8 terms; every `rule_action` result has a rule definition; unknown term → readable error; "What does Wait mean?" calls only the tool, no recommendation, only the 2 chat rows written, "What does hold mean?" gets no recommendation, 0 orders; the tool is offered to Claude with an optional term | `python3 -m unittest backend.tests.test_assistant -v` | OK | **13 tests, OK** (first run) |
+| Full unit suite | `python3 -m unittest discover -s backend/tests -t .` | OK | **164 tests, OK** |
+| SmokeTest check 5 extended: ask "What does Wait mean?" in the side panel; all four meanings on screen; last `assistant_turns` row has tool calls `[get_action_definitions]` and no recommendation; no new recommendation card; still one assistant order | `python3 -m backend.smoke` | PASS | **PASS 106/106** (`smoke-20261201-134717`), the 4 new checks pass on the first run; no AutoLoop cycle needed |
+
+Not checked: a live Claude answer to "What does Wait mean?" (needs the student's go-ahead to use the `.env` key).
+
