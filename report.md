@@ -17,6 +17,12 @@ A screen recording of the workstation. All trading shown is simulated (paper acc
 A screen recording of the trading assistant answering live with Claude on live Yahoo data for AAPL (paper account,
 simulated; not financial advice).
 
+[Watch the live voice video (`docs/media/live-voice.mov`, 1 min 26 s, 52.1 MB)](docs/media/live-voice.mov)
+
+A screen recording from 2026-12-03 on live Yahoo data for AAPL. The trading assistant is asked "Should I buy or sell
+now?", and then there is a two-way spoken conversation with OpenAI GPT-Live over WebRTC about recorded decision #1
+(voice session #4). Paper account, simulated; not financial advice.
+
 ## Summary
 
 A single local, AI-assisted market workstation and paper-trading bot, built as a course exercise in which the student
@@ -172,10 +178,14 @@ manual question, no trade):
 - "What happened to the paper account?" → "Nothing changed. It stayed at one thousand dollars cash and zero shares
   because this was a manual question and manual questions never place orders." This matches the record.
 - "Explain what the chart means" → the short SMA was slightly below the long SMA, a down crossover, and the analyst
-  suggested wait (correct), but it called the recorded Yahoo data a "test-price" snapshot (wrong). Open item.
+  suggested wait (correct), but it called the recorded Yahoo data a "test-price" snapshot (wrong). Fixed in
+  Prompt 19A: the instructions now say to describe the data source exactly as recorded and to call prices test data
+  only when the record labels them TEST. A live recheck is still to be done.
 - Each session used about 15 seconds of voice time and ended with the provider's `close_requested`.
 - Found and fixed: the transcript was stored in pieces when the two speakers' text interleaved, and a session
-  stayed open when End voice was pressed while the connection was still being set up.
+  stayed open when End voice was pressed while the connection was still being set up. A later SmokeTest run (121/122)
+  showed the grouping fix could still save two segments in the wrong order when a late piece arrived; that was fixed
+  too, and the SmokeTest then passed 122/122 twice.
 
 ## Design decisions
 
@@ -198,9 +208,9 @@ manual question, no trade):
   start-up; did not affect any check).
 - Not exercised live: an OpenAI decision call, a real microphone-permission denial (mocked only), automation on live
   Yahoo data, live provider timeouts or refusals (mocked only).
-- Live voice: the model once called recorded Yahoo data "test" data; the instructions should state the data source
-  exactly as recorded, then the check should be repeated live. The two fixes from the live session (transcript
-  grouping, End while connecting) are checked with the stand-in connection only.
+- Live voice: the model once called recorded Yahoo data "test" data. The instructions were corrected (Prompt 19A) but
+  not yet rechecked live. The two other fixes from the live session (transcript grouping, End while connecting) are
+  checked with the stand-in connection only.
 - Headless Google Chrome 158 on this Mac exits by itself about 31 s after it starts (cause unknown). The SmokeTest
   therefore opens a fresh browser for each check (see `docs/verification.md`).
 - GPT-Live facts (endpoint, events, the 15 s billed at each session start) come from OpenAI's guides; the maximum
